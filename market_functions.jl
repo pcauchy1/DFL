@@ -17,7 +17,7 @@ function day_ahead_dispatch(h)
     @variable(model, x[1:3])
 
     @constraint(model, A .<= x .<= B)
-    @constraint(model, G' * x == h)
+    @constraint(model, power_balance, G' * x == h)
 
     @objective(model, Min, (1/2) * x' * P * x + Q' * x)
 
@@ -26,8 +26,11 @@ function day_ahead_dispatch(h)
 
     generation = value.(x)
     total_cost = objective_value(model)
+    marginal_price = shadow_price(power_balance)
 
-    return generation, total_cost
+    generation[generation .<= 0.0001] .= 0
+
+    return generation, total_cost, marginal_price
 end
 
 function real_time_dispatch(p_DA, p_RT; kup = 1.0, kdown = 1.0)
@@ -39,19 +42,27 @@ function real_time_dispatch(p_DA, p_RT; kup = 1.0, kdown = 1.0)
     cup = kup .* c
     cdown = kdown .* c
 
-    delta = Pg_RT - sum(p_DA)
+    delta = p_RT - sum(p_DA)
     dup = max(delta, 0.0)
     ddown = max(-delta, 0.0)
 
-    model = Model(Ipopt.Optimizer)
+    model = JuMP.Model(Ipopt.Optimizer)
     @variable(model, rup[1:3] >= 0)
     @variable(model, rdown[1:3] >= 0)
-    @constraint(model, sum(rup) == dup)
-    @constraint(model, sum(rdown) == ddown)
+    @constraint(model, up_balance, sum(rup) == dup)
+    @constraint(model, down_balance, sum(rdown) == ddown)
     @constraint(model, [i=1:3], rup[i] <= B[i] - p_DA[i])
     @constraint(model, [i=1:3], rdown[i] <= p_DA[i])
     @expression(model, p_RT[i=1:3],p_DA[i] + rup[i] - rdown[i] )
-    @objective(model, Min,sum(a[i] * (p_DA[i] + rup[i] - rdown[i])^2 for i in 1:3) + cup' * rup + cdown' * rdown)
+    @objective(model, Min,
+        sum(
+            a[i] * (p_RT[i]^2 - p_DA[i]^2) +
+            c[i] * (rup[i] - rdown[i]) +
+            cup[i] * rup[i] +
+            cdown[i] * rdown[i]
+            for i in 1:3
+        )
+    )
 
     set_silent(model)
     optimize!(model)
@@ -60,5 +71,11 @@ function real_time_dispatch(p_DA, p_RT; kup = 1.0, kdown = 1.0)
     rdown_opt = value.(rdown)
     total_cost = objective_value(model)
 
-    return rup_opt, rdown_opt, total_cost
+    price_up = dup > 1e-8 ? shadow_price(up_balance) : NaN
+    price_down = ddown > 1e-8 ? shadow_price(down_balance) : NaN
+
+    rup_opt[rup_opt .<= 0.0001] .= 0
+    rdown_opt[rdown_opt .<= 0.0001] .= 0
+
+    return rup_opt, rdown_opt, total_cost, price_up, price_down
 end
